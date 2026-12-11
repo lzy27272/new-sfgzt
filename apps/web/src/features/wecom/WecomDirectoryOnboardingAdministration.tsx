@@ -148,7 +148,7 @@ export function WecomDirectoryOnboardingAdministration({
           positionId: reviewAssignment.positionId,
         } : undefined, employeeType)
       setNotice(result.status === 'APPROVED'
-        ? transfer ? '身份冲突已完成审核转移并启用，群推送开关未改变' : '入职申请已确认启用，群推送开关未改变'
+        ? result.message || (transfer ? '身份冲突已完成审核转移并启用，群推送开关未改变' : '入职申请已确认启用，群推送开关未改变')
         : result.message)
       setSelected(undefined); onClearTarget?.(); await reload()
     }

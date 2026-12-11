@@ -246,7 +246,9 @@ public class WeComDirectoryOnboardingAdministrationService {
                   ))
                   and (
                     (:organizationType = 'GROUP'
-                     and position.job_family = 'GROUP_MANAGEMENT')
+                     and (position.job_family = 'GROUP_MANAGEMENT'
+                          or position.code in ('OPERATIONS_DIRECTOR', 'OPERATIONS_MANAGER',
+                                               'OTA_OPERATION_MANAGER', 'OTA_OPERATION_ASSISTANT')))
                     or
                     (:organizationType = 'HOTEL' and (
                       position.applies_to_all_hotels = true or exists (
@@ -659,7 +661,10 @@ public class WeComDirectoryOnboardingAdministrationService {
                 values (:roleAssignmentId, :tenantId, :accountId, :roleId, :scopeOrgUnitId,
                         :scopeType, now(), :actorId, 'POSITION_ASSIGNMENT', :assignmentId)
                 """, identity);
-        if ("ASSIGNED_HOTELS".equals(grant.scopeType())) {
+        boolean hotelScopePendingConfiguration = "ASSIGNED_HOTELS".equals(grant.scopeType())
+                && grant.headquartersAssignment();
+        // Headquarters appointments keep an empty portfolio until an administrator assigns hotels.
+        if ("ASSIGNED_HOTELS".equals(grant.scopeType()) && !grant.headquartersAssignment()) {
             int insertedScope = jdbc.update("""
                     insert into employee_assignment_hotel_scope
                         (tenant_id, assignment_id, hotel_org_unit_id, created_by)
@@ -776,6 +781,7 @@ public class WeComDirectoryOnboardingAdministrationService {
         audit.put("assignmentManagementAuthorized", canManageAssignments);
         audit.put("orgUnitId", assignmentOrgUnitId);
         audit.put("positionId", assignmentPositionId);
+        audit.put("hotelScopePendingConfiguration", hotelScopePendingConfiguration);
         if (transfer != null) {
             audit.put("transferredFromAccountId", transfer.accountId());
             audit.put("transferReasonProvided", trimToNull(request.reason()) != null);
@@ -802,6 +808,9 @@ public class WeComDirectoryOnboardingAdministrationService {
                 : transfer == null
                 ? "已创建账号、任职、角色和个人企微绑定；群推送开关未改变"
                 : "已创建账号、任职和角色，并原子转移个人企微绑定；原账号会话已失效，群推送开关未改变";
+        if (hotelScopePendingConfiguration) {
+            message += "；请在人员与任职中配置负责门店，配置前不开放门店数据";
+        }
         return new ApprovalResponse(candidate.id(), accountId, "APPROVED", resultingBindingStatus,
                 candidate.rowVersion() + 1, message);
     }
@@ -1144,6 +1153,8 @@ public class WeComDirectoryOnboardingAdministrationService {
     ) {
         List<PositionGrant> rows = jdbc.query("""
                 select group_profile.default_role_id,
+                       (assignment_org.unit_type = 'GROUP' and assignment_org.parent_id is null)
+                           as headquarters_assignment,
                        coalesce(hotel_version.authorization_scope_type,
                                 group_version.authorization_scope_type) as authorization_scope_type,
                        coalesce(hotel_version.wecom_self_selectable,
@@ -1201,7 +1212,9 @@ public class WeComDirectoryOnboardingAdministrationService {
                        or assignment_org.unit_type in ('HOTEL', 'DEPARTMENT'))
                   and (
                     (assignment_org.unit_type = 'GROUP'
-                     and position.job_family = 'GROUP_MANAGEMENT'
+                     and (position.job_family = 'GROUP_MANAGEMENT'
+                          or position.code in ('OPERATIONS_DIRECTOR', 'OPERATIONS_MANAGER',
+                                               'OTA_OPERATION_MANAGER', 'OTA_OPERATION_ASSISTANT'))
                      and (:canManageAssignments or (
                          group_version.authorization_scope_type <> 'TENANT'
                          and not exists (
@@ -1231,7 +1244,8 @@ public class WeComDirectoryOnboardingAdministrationService {
                 rs.getObject("default_role_id", UUID.class),
                 rs.getString("authorization_scope_type"),
                 rs.getBoolean("wecom_self_selectable"),
-                rs.getBoolean("reviewer_assignable")
+                rs.getBoolean("reviewer_assignable"),
+                rs.getBoolean("headquarters_assignment")
         ));
         return rows.size() == 1 ? rows.getFirst() : null;
     }
@@ -1527,7 +1541,8 @@ public class WeComDirectoryOnboardingAdministrationService {
     ) { }
 
     private record PositionGrant(
-            UUID roleId, String scopeType, boolean selfSelectable, boolean reviewerAssignable
+            UUID roleId, String scopeType, boolean selfSelectable, boolean reviewerAssignable,
+            boolean headquartersAssignment
     ) { }
     private record ReviewCandidate(
             UUID id, String status, UUID hotelId, String hotelName, String unitType

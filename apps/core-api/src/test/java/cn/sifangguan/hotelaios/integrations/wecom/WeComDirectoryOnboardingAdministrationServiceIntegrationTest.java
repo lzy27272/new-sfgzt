@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -520,8 +521,7 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
                 .noneMatch(position -> "集团董事长".equals(position.name()));
         assertThat(reviewOptions.positions()).allSatisfy(position -> {
             assertThat(jdbc.queryForObject("""
-                    select position.job_family = 'GROUP_MANAGEMENT'
-                           and version.authorization_scope_type <> 'TENANT'
+                    select version.authorization_scope_type <> 'TENANT'
                            and not exists (
                                select 1 from role_permission grant_item
                                join permission permission_item
@@ -580,7 +580,8 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"GROUP_CHAIRMAN", "GROUP_GENERAL_MANAGER", "GROUP_VICE_PRESIDENT",
-            "HR_ADMINISTRATION", "HR_ADMINISTRATION_SUPERVISOR"})
+            "HR_ADMINISTRATION", "HR_ADMINISTRATION_SUPERVISOR", "OPERATIONS_DIRECTOR",
+            "OPERATIONS_MANAGER", "OTA_OPERATION_MANAGER", "OTA_OPERATION_ASSISTANT"})
     void assignmentManagerCanReviewAndAssignEveryPublishedHeadquartersRole(String positionCode) {
         useReviewerPermissions(Set.of("wecom-onboarding.review", "org.manage"));
         UUID candidateId = insertPendingHeadquartersCandidate(null);
@@ -588,7 +589,8 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
         var options = inTransaction(() -> service.reviewOptions(candidateId));
         assertThat(options.positions())
                 .extracting(WeComDirectoryOnboardingModels.ReviewAssignmentOption::name)
-                .contains("集团董事长", "集团总经理", "集团副总", "行政人事", "行政人事主管")
+                .contains("集团董事长", "集团总经理", "集团副总", "行政人事", "行政人事主管",
+                        "运营总监", "运营经理", "OTA运营经理", "OTA运营助理")
                 .doesNotContain("区域经理", "前台员工");
         assertThat(options.positions()).allSatisfy(option ->
                 assertThat(option.orgUnitId()).isEqualTo(GROUP_HEADQUARTERS));
@@ -638,6 +640,59 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"OPERATIONS_DIRECTOR", "OPERATIONS_MANAGER",
+            "OTA_OPERATION_MANAGER", "OTA_OPERATION_ASSISTANT"})
+    void operationsAssignmentAtHeadquartersKeepsExplicitEmptyHotelScope(String positionCode) {
+        useReviewerPermissions(Set.of("wecom-onboarding.review", "org.manage"));
+        UUID candidateId = insertPendingHeadquartersCandidate(null);
+        UUID positionId = positionId(positionCode);
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(transaction -> {
+            transaction.setRollbackOnly();
+            jdbc.update("""
+                    update position_function_profile_version version
+                    set authorization_scope_type = 'ASSIGNED_HOTELS', wecom_self_selectable = false
+                    from position_function_profile profile
+                    where version.tenant_id = profile.tenant_id and version.profile_id = profile.id
+                      and profile.tenant_id = ? and profile.position_id = ?
+                      and profile.scope_type = 'GROUP' and version.lifecycle_status = 'PUBLISHED'
+                    """, TENANT, positionId);
+            assertThat(service.reviewOptions(candidateId).positions())
+                    .extracting(WeComDirectoryOnboardingModels.ReviewAssignmentOption::positionId)
+                    .contains(positionId);
+
+            ApprovalResponse response = service.approve(candidateId,
+                    new DecisionRequest(0, "operations headquarters assignment", false,
+                            GROUP_HEADQUARTERS, positionId, "REGULAR"));
+
+            assertThat(response.status()).isEqualTo("APPROVED");
+            assertThat(response.message()).contains("人员与任职中配置负责门店", "配置前不开放门店数据");
+            assertThat(jdbc.queryForMap("""
+                    select assignment.position_id, assignment.org_unit_id,
+                           grant_item.scope_type, grant_item.scope_org_unit_id
+                    from employee_position_assignment assignment
+                    join role_assignment grant_item
+                      on grant_item.tenant_id = assignment.tenant_id
+                     and grant_item.source_assignment_id = assignment.id
+                    where grant_item.tenant_id = ? and grant_item.account_id = ?
+                    """, TENANT, response.accountId()))
+                    .containsEntry("position_id", positionId)
+                    .containsEntry("org_unit_id", GROUP_HEADQUARTERS)
+                    .containsEntry("scope_type", "ASSIGNED_HOTELS")
+                    .containsEntry("scope_org_unit_id", null);
+            assertThat(jdbc.queryForObject("""
+                    select count(*) from employee_assignment_hotel_scope scope
+                    join employee_position_assignment assignment
+                      on assignment.tenant_id = scope.tenant_id and assignment.id = scope.assignment_id
+                    join employee employee_item
+                      on employee_item.tenant_id = assignment.tenant_id
+                     and employee_item.id = assignment.employee_id
+                    where employee_item.tenant_id = ? and employee_item.account_id = ?
+                    """, Integer.class, TENANT, response.accountId())).isZero();
+        });
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"GROUP_CHAIRMAN", "GROUP_GENERAL_MANAGER",
             "HR_ADMINISTRATION", "HR_ADMINISTRATION_SUPERVISOR"})
     void ordinaryReviewerCannotForgeAProtectedHeadquartersAssignment(String positionCode) {
@@ -658,18 +713,31 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
         assertThat(identityCounts()).isEqualTo(before);
     }
 
-    @Test
-    void assignmentManagerCannotBypassEmployeeSelfSelectionRestrictions() {
+    @ParameterizedTest
+    @ValueSource(strings = {"GROUP_GENERAL_MANAGER", "OPERATIONS_DIRECTOR", "OPERATIONS_MANAGER",
+            "OTA_OPERATION_MANAGER", "OTA_OPERATION_ASSISTANT"})
+    void assignmentManagerCannotBypassEmployeeSelfSelectionRestrictions(String positionCode) {
         useReviewerPermissions(Set.of("wecom-onboarding.review", "org.manage"));
-        UUID candidateId = insertPendingHeadquartersCandidate(positionId("GROUP_GENERAL_MANAGER"));
-        Counts before = identityCounts();
+        UUID positionId = positionId(positionCode);
+        UUID candidateId = insertPendingHeadquartersCandidate(positionId);
+        new TransactionTemplate(transactionManager).executeWithoutResult(transaction -> {
+            transaction.setRollbackOnly();
+            jdbc.update("""
+                    update position_function_profile_version version set wecom_self_selectable = false
+                    from position_function_profile profile
+                    where version.tenant_id = profile.tenant_id and version.profile_id = profile.id
+                      and profile.tenant_id = ? and profile.position_id = ?
+                      and profile.scope_type = 'GROUP' and version.lifecycle_status = 'PUBLISHED'
+                    """, TENANT, positionId);
+            Counts before = identityCounts();
 
-        ApprovalResponse response = inTransaction(() -> service.approve(candidateId,
-                new DecisionRequest(0, "employee selected a protected position", false, null, null, "REGULAR")));
+            ApprovalResponse response = service.approve(candidateId,
+                    new DecisionRequest(0, "employee selected a protected position", false, null, null, "REGULAR"));
 
-        assertThat(response.status()).isEqualTo("PENDING_APPROVAL");
-        assertThat(response.accountId()).isNull();
-        assertThat(identityCounts()).isEqualTo(before);
+            assertThat(response.status()).isEqualTo("PENDING_APPROVAL");
+            assertThat(response.accountId()).isNull();
+            assertThat(identityCounts()).isEqualTo(before);
+        });
     }
 
     @Test
@@ -720,11 +788,16 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"INACTIVE", "DRAFT", "DELETED"})
-    void assignmentManagerCannotUseAHeadquartersPositionThatBecameUnavailable(String unavailableState) {
+    @CsvSource({"GROUP_CHAIRMAN, INACTIVE", "GROUP_CHAIRMAN, DRAFT", "GROUP_CHAIRMAN, DELETED",
+            "OPERATIONS_DIRECTOR, INACTIVE", "OPERATIONS_DIRECTOR, DRAFT", "OPERATIONS_DIRECTOR, DELETED",
+            "OPERATIONS_MANAGER, INACTIVE", "OPERATIONS_MANAGER, DRAFT", "OPERATIONS_MANAGER, DELETED",
+            "OTA_OPERATION_MANAGER, INACTIVE", "OTA_OPERATION_MANAGER, DRAFT", "OTA_OPERATION_MANAGER, DELETED",
+            "OTA_OPERATION_ASSISTANT, INACTIVE", "OTA_OPERATION_ASSISTANT, DRAFT", "OTA_OPERATION_ASSISTANT, DELETED"})
+    void assignmentManagerCannotUseAHeadquartersPositionThatBecameUnavailable(
+            String positionCode, String unavailableState) {
         useReviewerPermissions(Set.of("wecom-onboarding.review", "org.manage"));
         UUID candidateId = insertPendingHeadquartersCandidate(null);
-        UUID positionId = positionId("GROUP_CHAIRMAN");
+        UUID positionId = positionId(positionCode);
         assertThat(inTransaction(() -> service.reviewOptions(candidateId)).positions())
                 .extracting(WeComDirectoryOnboardingModels.ReviewAssignmentOption::positionId)
                 .contains(positionId);
@@ -732,6 +805,14 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
         new TransactionTemplate(transactionManager).executeWithoutResult(transaction -> {
             transaction.setRollbackOnly();
             if ("DRAFT".equals(unavailableState)) {
+                jdbc.update("""
+                        update position_function_profile_version version
+                        set lifecycle_status = 'ARCHIVED'
+                        from position_function_profile profile
+                        where version.tenant_id = profile.tenant_id and version.profile_id = profile.id
+                          and profile.tenant_id = ? and profile.position_id = ?
+                          and profile.scope_type = 'GROUP' and version.lifecycle_status = 'DRAFT'
+                        """, TENANT, positionId);
                 jdbc.update("""
                         update position_function_profile_version version
                         set lifecycle_status = 'DRAFT', published_at = null, published_by = null
@@ -755,6 +836,38 @@ class WeComDirectoryOnboardingAdministrationServiceIntegrationTest {
             Counts before = identityCounts();
             ApprovalResponse response = service.approve(candidateId,
                     new DecisionRequest(0, "position became unavailable", false,
+                            GROUP_HEADQUARTERS, positionId, "REGULAR"));
+            assertThat(response.status()).isEqualTo("PENDING_APPROVAL");
+            assertThat(response.accountId()).isNull();
+            assertThat(identityCounts()).isEqualTo(before);
+        });
+    }
+
+    @Test
+    void ordinaryReviewerRechecksOperationsProtectedPermissionsAfterOptionsWereLoaded() {
+        useReviewerPermissions(Set.of("wecom-onboarding.review"));
+        UUID candidateId = insertPendingHeadquartersCandidate(null);
+        UUID positionId = positionId("OPERATIONS_MANAGER");
+        assertThat(inTransaction(() -> service.reviewOptions(candidateId)).positions())
+                .extracting(WeComDirectoryOnboardingModels.ReviewAssignmentOption::positionId)
+                .contains(positionId);
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(transaction -> {
+            transaction.setRollbackOnly();
+            jdbc.update("""
+                    insert into role_permission (tenant_id, role_id, permission_id)
+                    select profile.tenant_id, profile.default_role_id, permission.id
+                    from position_function_profile profile cross join permission
+                    where profile.tenant_id = ? and profile.position_id = ? and profile.scope_type = 'GROUP'
+                      and permission.code = 'org.manage'
+                    on conflict do nothing
+                    """, TENANT, positionId);
+            assertThat(service.reviewOptions(candidateId).positions())
+                    .extracting(WeComDirectoryOnboardingModels.ReviewAssignmentOption::positionId)
+                    .doesNotContain(positionId);
+            Counts before = identityCounts();
+            ApprovalResponse response = service.approve(candidateId,
+                    new DecisionRequest(0, "protected permission added", false,
                             GROUP_HEADQUARTERS, positionId, "REGULAR"));
             assertThat(response.status()).isEqualTo("PENDING_APPROVAL");
             assertThat(response.accountId()).isNull();
