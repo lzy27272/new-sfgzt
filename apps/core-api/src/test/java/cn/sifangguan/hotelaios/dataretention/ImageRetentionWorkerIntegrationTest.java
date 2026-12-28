@@ -162,6 +162,97 @@ class ImageRetentionWorkerIntegrationTest {
         assertThat(state(boundary)).isEqualTo("DELETED");
         assertThat(state(justBefore)).isEqualTo("AVAILABLE");
     }
+
+    @Test void activityPhotosRetryOldNamespaceFailuresAndKeepRecentHeldAndBackingOffObjects() throws Exception {
+        var old=activityPhoto(32,false);
+        var missing=activityPhoto(40,false);
+        var recent=activityPhoto(30,false);
+        var held=activityPhoto(70,true);
+        var backoff=activityPhoto(40,false);
+        jdbc.update("update image_retention_object set state='DELETE_FAILED',last_error='UNSAFE_OBJECT_NAMESPACE',last_attempt_at=now()-interval '31 minutes' where id=?",old.ledgerId());
+        jdbc.update("update image_retention_object set state='DELETE_FAILED',last_error='UNSAFE_OBJECT_NAMESPACE',last_attempt_at=now() where id=?",backoff.ledgerId());
+        Files.delete(ROOT.resolve(missing.key()));
+        long metadataCount=jdbc.queryForObject("select count(*) from daily_activity_photo",Long.class);
+        assertThat(worker.processTenant(TENANT)).isEqualTo(2);
+        assertThat(state(old.ledgerId())).isEqualTo("DELETED");
+        assertThat(state(missing.ledgerId())).isEqualTo("DELETED");
+        assertThat(Files.exists(ROOT.resolve(old.key()))).isFalse();
+        for(var photo:java.util.List.of(recent,held,backoff)) assertThat(Files.exists(ROOT.resolve(photo.key()))).isTrue();
+        assertThat(state(recent.ledgerId())).isEqualTo("AVAILABLE");
+        assertThat(state(held.ledgerId())).isEqualTo("AVAILABLE");
+        assertThat(state(backoff.ledgerId())).isEqualTo("DELETE_FAILED");
+        assertThat(jdbc.queryForObject("select last_error from image_retention_object where id=?",String.class,old.ledgerId())).isNull();
+        assertThat(jdbc.queryForObject("select count(*) from daily_activity_photo",Long.class)).isEqualTo(metadataCount);
+        assertThat(worker.processTenant(TENANT)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from audit_log where resource_id=? and action='IMAGE_RETENTION_DELETED'",Integer.class,old.ledgerId())).isEqualTo(1);
+    }
+
+    @Test void sharedActivityReferencesDoNotExtendAgeClearHoldsOrResurrectDeletedObjects() throws Exception {
+        var expired=activityPhoto(40,false);
+        var held=activityPhoto(40,true);
+        copyActivityReference(expired);
+        copyActivityReference(held);
+        assertThat(jdbc.queryForObject("select count(*) from image_retention_object",Integer.class)).isEqualTo(2);
+        assertThat(worker.processTenant(TENANT)).isEqualTo(1);
+        assertThat(state(expired.ledgerId())).isEqualTo("DELETED");
+        assertThat(state(held.ledgerId())).isEqualTo("AVAILABLE");
+        assertThat(Files.exists(ROOT.resolve(held.key()))).isTrue();
+        copyActivityReference(expired);
+        assertThat(state(expired.ledgerId())).isEqualTo("DELETED");
+        assertThat(Files.exists(ROOT.resolve(expired.key()))).isFalse();
+        assertThat(worker.processTenant(TENANT)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from audit_log where resource_id=? and action='IMAGE_RETENTION_DELETED'",Integer.class,expired.ledgerId())).isEqualTo(1);
+    }
+
+    @Test void nonImageSharedReferenceStillPreventsActivityPhotoDeletion() throws Exception {
+        var photo=activityPhoto(40,false);
+        UUID revision=UUID.randomUUID();
+        jdbc.update("insert into daily_report_revision(id,tenant_id,report_id,revision_no,created_by_account_id) values(?,?,?,1,?)",revision,TENANT,photo.reportId(),UUID.fromString(CEO));
+        jdbc.update("""
+                insert into daily_report_evidence(tenant_id,revision_id,evidence_type,object_key,media_type,uploaded_by_account_id)
+                values(?,?,'DOCUMENT',?,'application/pdf',?)
+                """,TENANT,revision,photo.key(),UUID.fromString(CEO));
+        assertThat(worker.processTenant(TENANT)).isZero();
+        assertThat(state(photo.ledgerId())).isEqualTo("DELETE_FAILED");
+        assertThat(jdbc.queryForObject("select last_error from image_retention_object where id=?",String.class,photo.ledgerId())).isEqualTo("NON_IMAGE_REFERENCE");
+        assertThat(Files.exists(ROOT.resolve(photo.key()))).isTrue();
+    }
+
+    ActivityPhoto activityPhoto(int days,boolean held) throws Exception {
+        UUID report=UUID.randomUUID(),photoId=UUID.randomUUID();
+        // Use the real photo table and upload trigger, including its immutable metadata.
+        assertThat(jdbc.update("""
+                insert into daily_report(id,tenant_id,hotel_org_unit_id,org_unit_id,employee_id,position_assignment_id,
+                    business_date,timezone,cutoff_local_time,template_version_id,work_package_version_id,trace_id,created_by_account_id)
+                select ?,a.tenant_id,a.org_unit_id,a.org_unit_id,a.employee_id,a.id,
+                    date '2100-01-01'+(select count(*)::int from daily_report),'Asia/Shanghai',time '18:00',t.id,w.id,?,?
+                from employee_position_assignment a
+                join daily_report_template_version t on t.tenant_id=a.tenant_id
+                join work_package_version w on w.tenant_id=a.tenant_id
+                where a.tenant_id=? order by a.id,t.id,w.id limit 1
+                """,report,UUID.randomUUID(),UUID.fromString(CEO),TENANT)).isEqualTo(1);
+        String key=TENANT+"/daily-activities/"+report+"/"+photoId+".image";
+        Path file=ROOT.resolve(key); Files.createDirectories(file.getParent());
+        byte[] bytes=("test-activity-image-"+photoId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(file,bytes);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        jdbc.update("""
+                insert into daily_activity_photo(id,tenant_id,report_id,object_key,original_name,media_type,size_bytes,sha256,scan_status,uploaded_by)
+                values(?,?,?,?,'activity.jpg','image/jpeg',?,?,'SANITIZED_IMAGE',?)
+                """,photoId,TENANT,report,key,bytes.length,sha,UUID.fromString(CEO));
+        UUID ledger=jdbc.queryForObject("select id from image_retention_object where tenant_id=? and object_key=? and source_type='daily_activity_photo'",UUID.class,TENANT,key);
+        jdbc.update("update image_retention_object set uploaded_at=now()-?*interval '24 hours',legal_hold=?,hold_reason=? where id=?",days,held,held?"important":null,ledger);
+        return new ActivityPhoto(photoId,ledger,report,key);
+    }
+    void copyActivityReference(ActivityPhoto photo) {
+        jdbc.update("""
+                insert into daily_activity_photo(id,tenant_id,report_id,object_key,original_name,media_type,size_bytes,sha256,scan_status,uploaded_by)
+                select ?,tenant_id,report_id,object_key,original_name,media_type,size_bytes,sha256,scan_status,uploaded_by
+                from daily_activity_photo where id=?
+                """,UUID.randomUUID(),photo.sourceId());
+    }
+    record ActivityPhoto(UUID sourceId,UUID ledgerId,UUID reportId,String key) {}
+
     UUID image(int days,boolean held) throws Exception {
         UUID id=UUID.randomUUID(); Path file=file(id); Files.createDirectories(file.getParent());
         byte[] bytes=("test-image-"+id).getBytes(java.nio.charset.StandardCharsets.UTF_8); Files.write(file,bytes);

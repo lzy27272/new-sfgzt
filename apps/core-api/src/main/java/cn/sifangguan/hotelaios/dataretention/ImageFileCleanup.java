@@ -30,7 +30,8 @@ public class ImageFileCleanup {
         Path relative = Path.of(objectKey);
         if (relative.isAbsolute() || !relative.normalize().equals(relative)
                 || relative.getNameCount() < 4
-                || !java.util.Set.of("work-records", "tasks", "daily-reports").contains(relative.getName(1).toString())) {
+                || !java.util.Set.of("work-records", "tasks", "daily-reports", "daily-activities")
+                    .contains(relative.getName(1).toString())) {
             throw new IOException("UNSAFE_OBJECT_NAMESPACE");
         }
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)

@@ -101,6 +101,7 @@ public class ImageRetentionWorker {
                   select media_type from attachment where tenant_id=:tenant and object_key=:key
                   union all select media_type from task_evidence where tenant_id=:tenant and object_key=:key
                   union all select media_type from daily_report_evidence where tenant_id=:tenant and object_key=:key
+                  union all select media_type from daily_activity_photo where tenant_id=:tenant and object_key=:key
                 ) refs where media_type is null or media_type not like 'image/%'
                 """, params, Long.class);
         try {
